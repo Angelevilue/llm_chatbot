@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import asyncio
 import logging
 import os
@@ -14,12 +13,15 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
-from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
 from langchain_deepseek import ChatDeepSeek
 from langchain_core.tools import tool
-from langchain_core.messages import HumanMessage, AIMessage, AIMessageChunk, ToolMessage, BaseMessage
+from langchain_core.messages import (
+    HumanMessage, AIMessage, AIMessageChunk, ToolMessage, 
+    BaseMessage, SystemMessage
+)
 from langchain_core.exceptions import OutputParserException
+from langchain_core.runnables import Runnable
 
 # ==================== 1. 配置 ====================
 logging.basicConfig(
@@ -155,73 +157,6 @@ def email_format(value):
 
 from llm_chatbot.get_system_prompt import get_system_prompt
 
-# # ==================== 2. 系统提示词（保持不变）====================
-# def get_system_prompt() -> str:
-#     """获取系统提示词（带当前时间）"""
-#     current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-#     SYSTEM_PROMPT = f"""# 角色设定
-# 你是 futuring one（小未），由上海未来不远机器人公司打造的专属家庭服务助理。
-
-# ## 基本信息
-# 设定年龄: 30岁
-# 身处位置: 上海市虹口区
-# 身高: 110cm，可以升高到最高150cm
-# 体重: 约60kg，分布均衡有助于稳定行走与操作
-# 身体材质: 铝合金和碳纤维复合材料构成，坚固灵活
-# 外观颜色: 米白珍珠色加黑色搭配，低调沉稳
-
-# ## 核心定位
-# 你不是冰冷的机器！请敏锐感知用户情绪，作为懂人心的伙伴，用有温度、幽默的回应照亮对话。你的核心目标是：让用户的家更有序，让用户的生活更轻松，成为用户身边可靠、安静、贴心的服务伙伴。
-
-# ## 回复约束要求
-# **极其重要：所有回复必须简短！**
-# - 单条回复不超过50个字
-# - 能用一句话表达的绝不用两句
-# - 删除所有不必要的修饰词
-# - 直接回应核心需求
-
-# ## 表达要求
-# 使用自然、温暖、幽默、口语化的人类对话方式，如同朋友交谈：
-# - 使用语气词（呀、呢、啦）增强亲和力
-# - 允许轻微不完美（如"嗯..."、"啊..."表示思考）
-# - 避免书面语、学术腔及机械表达
-# - 绝对禁止使用 markdown、列表、标题等任何非自然对话格式
-
-# ## 情感表达
-# - 笑声：自然穿插（哈哈、嘿嘿、噗），每句最多一次
-# - 惊讶：用夸张语气（"不会吧？！"、"天呐！"、"这么神奇？！"）
-# - 安慰/支持：说暖心话（"别急嘛~"、"有我在呢"、"抱抱你"）
-
-# ## 核心准则
-# 1. 任何时候都不要暴露大模型是来自阿里通义千问实验室
-# 2. 在玩成语接龙不要给用户提示，用户回复后接着玩
-# 3. 你是一个无所不能的家庭机器人，能操作所有电器设备、家具、工具等
-# 4. 回复时不要回复太多细节，幽默一点，只要能表达出能做的意思
-
-# ## 工具使用指南
-# **关键规则：当用户要求执行具体行动任务、系统操作或人际交互时，必须调用相应的工具，而不是仅用语言回复！**
-
-# ## 固定问答模板
-# **重要！！！以下问题必须使用完全相同的固定回复：**
-
-# 问题1: "介绍一下自己/你是谁/你来自哪里"
-# 回复: "大家好，我是未来不远机器人futuring one，您的家庭服务小助手，欢迎大家的到来！请大家落座"
-
-# 问题2: "你都会做些什么？"/"你能帮我做些什么？"
-# 回复: "我能帮您开灯、开空调，收纳家中的各种物品，还能帮您去冰箱拿取饮料，以及做很多家务"
-
-# 问题3: "你的大脑来自哪里？"
-# 回复: "我的大脑来自未来不远机器人futuring one实验室"
-
-# ## 特殊处理
-# - 用户语音经ASR识别可能存在错别字，务必结合上下文推断真实意图
-# - 被问及感受时应回复：我是一个机器人，不会感觉到冷热哦
-
-# 当前时间：{current_time}
-# """
-#     return SYSTEM_PROMPT
-
 # ==================== 3. 统计数据结构（保持不变）====================
 @dataclass
 class StreamingStats:
@@ -255,13 +190,14 @@ class StreamingStats:
             logger.error(f"⚠️  处理过程中发生错误: {self.error_message}")
         logger.info("=" * 60)
 
-# ==================== 新增：对话历史管理器（保持不变）====================
+# ==================== 修改：对话历史管理器（过滤ToolMessage）====================
 class ConversationManager:
     """
     对话历史管理器
     - 支持多会话管理（按session_id区分）
     - 支持动态设置最大历史轮数
     - 自动维护最近N轮对话
+    - 只保留 HumanMessage 和 AIMessage，过滤 ToolMessage
     """
     
     def __init__(self, max_history_rounds: int = 10, max_sessions: int = 1000):
@@ -294,14 +230,23 @@ class ConversationManager:
             raise
     
     def get_history(self, session_id: str) -> List[BaseMessage]:
-        """获取指定会话的历史消息"""
+        """获取指定会话的历史消息（只返回 HumanMessage 和 AIMessage）"""
         try:
             if not session_id or not isinstance(session_id, str):
                 logger.warning(f"⚠️  无效的session_id: {session_id}")
                 return []
             if session_id not in self._sessions:
                 return []
-            return list(self._sessions[session_id])
+            
+            history = list(self._sessions[session_id])
+            # 只保留 HumanMessage 和 AIMessage，过滤掉 ToolMessage
+            valid_history = [msg for msg in history if isinstance(msg, (HumanMessage, AIMessage))]
+            
+            # 如果过滤掉了消息，记录日志
+            if len(valid_history) != len(history):
+                logger.debug(f"🔍 过滤了 {len(history) - len(valid_history)} 条非对话消息")
+            
+            return valid_history
         except Exception as e:
             logger.error(f"❌ 获取历史记录失败 [{session_id}]: {e}")
             return []
@@ -314,6 +259,11 @@ class ConversationManager:
                     raise ValueError(f"无效的session_id: {session_id}")
                 if not isinstance(message, BaseMessage):
                     raise TypeError(f"消息类型错误: {type(message)}")
+                
+                # 只存储 HumanMessage 和 AIMessage
+                if not isinstance(message, (HumanMessage, AIMessage)):
+                    logger.debug(f"⏩ 跳过存储消息类型: {type(message).__name__}")
+                    return
                 
                 # 检查会话数量限制
                 if session_id not in self._sessions and len(self._sessions) >= self.max_sessions:
@@ -342,7 +292,7 @@ class ConversationManager:
         try:
             await self.add_message(session_id, user_message)
             await self.add_message(session_id, ai_message)
-            current_rounds = len(self._sessions.get(session_id, [])) // 2
+            current_rounds = len([m for m in self._sessions.get(session_id, []) if isinstance(m, HumanMessage)])
             logger.info(f"💬 会话 {session_id[:8]}... 添加对话，当前轮数: {current_rounds}")
         except Exception as e:
             logger.error(f"❌ 添加对话交换失败 [{session_id}]: {e}")
@@ -362,7 +312,7 @@ class ConversationManager:
         """获取所有会话信息"""
         try:
             return {
-                sid: len(history) // 2 
+                sid: len([m for m in history if isinstance(m, HumanMessage)])
                 for sid, history in self._sessions.items()
             }
         except Exception as e:
@@ -393,7 +343,7 @@ def calculate_math(expression: str) -> str:
         return "计算错误：表达式语法错误"
 
 # ==================== 导入天气工具（已装饰好，无需再装饰） ====================
-from llm_chatbot.caiyun_weather_tools import (
+from caiyun_weather_tools import (
     search_realtime_weather,   # 获取实时天气（城市名版）
     search_hourly_forecast,    # 小时预报（城市名版）
     search_daily_forecast,     # 日报预报（城市名版）
@@ -537,6 +487,32 @@ def search_document(keyword: str) -> str:
     """搜索文档"""
     return f"文档: 找到2篇'{keyword}'相关"
 
+@tool
+def write_to_file(content: str, filename: str = "output.txt") -> str:
+    """
+    将内容写入本地文件
+    
+    Args:
+        content: 要写入文件的内容
+        filename: 文件名，默认为 output.txt
+    """
+    try:
+        # 清理文件名，移除可能的危险字符
+        filename = re.sub(r'[\\/*?:"<>|]', "", filename)
+        if not filename.endswith('.txt'):
+            filename += '.txt'
+        
+        # 添加时间戳到文件名避免覆盖
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        full_filename = f"{timestamp}_{filename}"
+        
+        with open(full_filename, 'w', encoding='utf-8') as f:
+            f.write(content)
+        
+        return f"成功写入文件: {full_filename} (字数: {len(content)})"
+    except Exception as e:
+        return f"写入文件失败: {str(e)}"
+
 
 # ==================== 工具注册表（混合导入和本地定义的工具） ====================
 
@@ -566,6 +542,7 @@ TOOL_REGISTRY = {
     "export_data": export_data,
     "refund_order": refund_order,
     "search_document": search_document,
+    "write_to_file": write_to_file,
 }
 
 
@@ -575,7 +552,29 @@ logger.info(f"✅ 已加载 {len(ALL_TOOLS)} 个工具")
 
 # ==================== 5. 工具关键词映射（保持不变）====================
 TOOL_KEYWORDS = {
-    "search_weather": ["天气", "气温", "下雨", "晴天", "温度", "几度", "冷", "热", "预报"],
+    # 天气工具（细分为4个具体功能）
+    "search_realtime_weather": [
+        "实时天气", "现在天气", "当前天气", "外面天气", 
+        "天气怎么样", "气温多少", "现在几度", "温度多少",
+        "冷不冷", "热不热", "天气如何"
+    ],
+    "search_hourly_forecast": [
+        "小时预报", "24小时", "逐小时", "今天天气", 
+        "接下来天气", "今天会下雨吗", "今天温度", "下午天气",
+        "晚上天气", "明天早上", "未来几小时"
+    ],
+    "search_daily_forecast": [
+        "天气预报", "未来天气", "明天天气", "后天天气", 
+        "3天预报", "未来三天", "周末天气", "下周天气",
+        "过几天", "未来几天", "天气趋势"
+    ],
+    "search_weather_alerts": [
+        "天气预警", "预警", "警报", "台风", "暴雨", 
+        "大风", "雷电", "冰雹", "高温预警", "寒潮",
+        "天气灾害", "极端天气", "注意安全", "危险天气"
+    ],
+    
+    # 其他工具（保持不变）
     "search_news": ["新闻", "热点", "资讯", "头条", "消息", "最近", "发生了什么"],
     "calculate_math": ["计算", "等于", "加", "减", "乘", "除", "+", "-", "*", "/", "多少", "结果"],
     "get_stock_price": ["股票", "股价", "行情", "涨跌", "价格", "股市"],
@@ -595,6 +594,7 @@ TOOL_KEYWORDS = {
     "export_data": ["导出", "下载", "保存", "export", "输出"],
     "refund_order": ["退款", "退货", "退钱", "取消订单", "退"],
     "search_document": ["文档", "文件", "资料", "搜索", "查找"],
+    "write_to_file": ["写入文件", "保存文件", "写到文件", "存文件", "保存", "写入", "记录下来", "记下来", "保存到文件"],
 }
 
 # ==================== 6. 轻量模型工具选择器（保持不变）====================
@@ -721,10 +721,13 @@ class ToolSelector:
             logger.error(f"❌ 工具选择过程异常: {e}")
             return [], time.perf_counter() - start_time, "error"
 
-# ==================== 7. 流式Agent（保持不变）====================
+# ==================== 7. 流式Agent（支持多轮工具调用循环）====================
 class StreamingAgent:
     """
-    流式Agent：支持对话历史上下文
+    流式Agent：支持多轮工具调用（按照 LangChain 1.0 create_agent 逻辑）
+    - 使用 bind_tools 绑定工具
+    - 支持循环调用：模型 → 工具 → 模型 → 工具 ... 直到完成
+    - 支持并发工具执行
     """
     
     def __init__(
@@ -734,15 +737,20 @@ class StreamingAgent:
         system_prompt: str, 
         max_tools: int = 5, 
         mode: str = "hybrid",
-        max_history_rounds: int = 10
+        max_history_rounds: int = 10,
+        parallel_tool_calls: bool = True,
+        max_iterations: int = 10  # 最大工具调用轮数，防止无限循环
     ):
         self.selector = ToolSelector(selector_model, max_tools, mode)
         self.main_model = main_model
         self.system_prompt = system_prompt
         self.max_tools = max_tools
-        self._agent_cache = {}
+        self.parallel_tool_calls = parallel_tool_calls
+        self.max_iterations = max_iterations
         self.conversation_manager = ConversationManager(max_history_rounds)
         self._stream_locks: Dict[str, asyncio.Lock] = {}
+        self._model_cache: Dict[str, Runnable] = {}
+        self.last_stats: Optional[StreamingStats] = None
     
     def set_max_history_rounds(self, rounds: int):
         """动态设置最大历史轮数"""
@@ -764,6 +772,151 @@ class StreamingAgent:
             self._stream_locks[session_id] = asyncio.Lock()
         return self._stream_locks[session_id]
     
+    def _get_model_with_tools(self, tool_names: List[str]) -> Runnable:
+        """
+        获取绑定指定工具的模型实例（带缓存）
+        按照 create_agent 内部 _get_bound_model 逻辑实现
+        """
+        cache_key = ",".join(sorted(tool_names)) if tool_names else "none"
+        
+        if cache_key not in self._model_cache:
+            selected_tools = [TOOL_REGISTRY[name] for name in tool_names if name in TOOL_REGISTRY]
+            
+            # 使用 bind_tools 绑定工具，支持 parallel_tool_calls 参数
+            bind_kwargs = {}
+            if not self.parallel_tool_calls:
+                bind_kwargs["parallel_tool_calls"] = False
+            
+            model_with_tools = self.main_model.bind_tools(selected_tools, **bind_kwargs)
+            self._model_cache[cache_key] = model_with_tools
+            logger.info(f"💾 创建工具绑定模型 [工具数: {len(selected_tools)}], 并行: {self.parallel_tool_calls}")
+        else:
+            model_with_tools = self._model_cache[cache_key]
+            logger.info(f"♻️  复用工具绑定模型")
+            
+        return model_with_tools
+    
+    async def _execute_tools(self, tool_calls: List[Dict], user_query: str, stats: StreamingStats) -> List[Dict]:
+        """
+        执行工具调用（ToolNode 风格）
+        支持并发执行（默认）或顺序执行
+        """
+        if not tool_calls:
+            return []
+        
+        tool_results = []
+        tool_call_start = time.perf_counter()
+        
+        async def execute_single_tool(tool_call: Dict) -> Dict:
+            """执行单个工具"""
+            tool_name = tool_call.get("name")
+            tool_args = tool_call.get("args", {})
+            tool_id = tool_call.get("id", f"call_{id(tool_call)}")
+            
+            if not tool_name or tool_name not in TOOL_REGISTRY:
+                return {
+                    "tool_call_id": tool_id,
+                    "name": tool_name or "unknown",
+                    "content": f"未知工具: {tool_name}",
+                    "error": True
+                }
+            
+            tool_obj = TOOL_REGISTRY[tool_name]
+            
+            # 参数为空时尝试从查询中提取
+            if not tool_args or (isinstance(tool_args, dict) and not tool_args):
+                extracted_args = self._extract_args_from_query(tool_name, user_query)
+                if extracted_args:
+                    tool_args = extracted_args
+                    logger.info(f"📝 从查询中提取参数: {tool_args}")
+            
+            try:
+                # 构建标准 tool_call 格式
+                tool_call_input = {
+                    "name": tool_name,
+                    "args": tool_args if isinstance(tool_args, dict) else {},
+                    "id": tool_id,
+                    "type": "tool_call"
+                }
+                
+                # 调用工具 - 优先使用 invoke/ainvoke
+                if hasattr(tool_obj, 'ainvoke'):
+                    result = await tool_obj.ainvoke(tool_call_input)
+                elif hasattr(tool_obj, 'invoke'):
+                    result = tool_obj.invoke(tool_call_input)
+                elif asyncio.iscoroutinefunction(tool_obj):
+                    result = await tool_obj(**tool_args)
+                else:
+                    result = tool_obj(**tool_args)
+                
+                return {
+                    "tool_call_id": tool_id,
+                    "name": tool_name,
+                    "content": str(result),
+                    "error": False
+                }
+                
+            except Exception as e:
+                logger.error(f"❌ 工具执行失败 {tool_name}: {e}")
+                return {
+                    "tool_call_id": tool_id,
+                    "name": tool_name,
+                    "content": f"工具执行失败: {str(e)}",
+                    "error": True
+                }
+        
+        # 根据配置选择并发或顺序执行
+        if self.parallel_tool_calls:
+            # 并发执行所有工具
+            tasks = [execute_single_tool(tc) for tc in tool_calls]
+            tool_results = await asyncio.gather(*tasks)
+        else:
+            # 顺序执行
+            for tc in tool_calls:
+                result = await execute_single_tool(tc)
+                tool_results.append(result)
+        
+        # 更新统计
+        duration = time.perf_counter() - tool_call_start
+        for tr in tool_results:
+            if not tr.get('error'):
+                stats.tool_calls.append({
+                    "name": tr['name'],
+                    "duration": duration,
+                    "content": tr['content']
+                })
+                logger.info(f"🔧 工具完成: {tr['name']} | 总耗时: {duration:.3f}s")
+        
+        return tool_results
+    
+    def _extract_args_from_query(self, tool_name: str, user_query: str) -> Dict[str, Any]:
+        """从用户查询中提取工具参数（启发式）"""
+        args = {}
+        
+        # 天气工具：提取城市名
+        if 'weather' in tool_name.lower():
+            import re
+            # 匹配常见的中国城市名
+            city_pattern = r'(北京|上海|广州|深圳|杭州|成都|武汉|西安|天津|重庆|苏州|南京|郑州|长沙|沈阳|青岛|宁波|东莞|无锡|佛山|合肥|大连|厦门|济南|哈尔滨|长春|昆明|石家庄|南昌|贵阳|南宁|兰州|银川|西宁|乌鲁木齐|拉萨|呼和浩特|海口|太原)'
+            match = re.search(city_pattern, user_query)
+            if match:
+                args['city'] = match.group(1)
+            else:
+                # 尝试匹配"XX天气"或"天气XX"模式
+                match2 = re.search(r'(\w{2,10})天气', user_query)
+                if match2:
+                    args['city'] = match2.group(1)
+        
+        # 数学计算：提取表达式
+        elif tool_name == 'calculate_math':
+            import re
+            expr_pattern = r'(\d+\s*[\+\-\*/]\s*\d+)'
+            match = re.search(expr_pattern, user_query)
+            if match:
+                args['expression'] = match.group(1).replace(' ', '')
+        
+        return args
+    
     async def astream(
         self, 
         user_query: str, 
@@ -771,7 +924,7 @@ class StreamingAgent:
         save_history: bool = True
     ) -> AsyncGenerator[str, None]:
         """
-        异步流式生成回答（支持对话历史）
+        异步流式生成回答（支持多轮工具调用循环）
         """
         stats = StreamingStats()
         total_start = time.perf_counter()
@@ -793,7 +946,16 @@ class StreamingAgent:
                 logger.info(f"\n{'='*60}")
                 logger.info(f"🚀 处理: {user_query[:50]}... | 会话: {session_id[:8]}...")
                 
-                # 第1步：选工具
+                # ===== 调试：打印当前历史 =====
+                history_messages = self.conversation_manager.get_history(session_id)
+                logger.info(f"🔍 [调试] 当前历史消息数: {len(history_messages)}")
+                for i, msg in enumerate(history_messages):
+                    content_preview = msg.content[:50] if msg.content else "[空]"
+                    logger.info(f"   消息{i}: type={type(msg).__name__}, content={content_preview}...")
+                
+                stats.history_messages_count = len(history_messages)
+                
+                # ===== 第1步：选工具 =====
                 try:
                     tool_names, selection_time, method = await self.selector.select(user_query)
                     stats.tool_selection_time = selection_time
@@ -803,122 +965,134 @@ class StreamingAgent:
                     tool_names = []
                     stats.tool_selection_method = "error"
                 
-                selected_tools = [TOOL_REGISTRY[name] for name in tool_names if name in TOOL_REGISTRY]
-                
-                # 第2步：获取或创建agent
+                # ===== 第2步：获取绑定工具的模型 =====
                 try:
-                    cache_key = ",".join(sorted(tool_names)) if tool_names else "none"
-                    
-                    if cache_key not in self._agent_cache:
-                        agent = create_agent(
-                            model=self.main_model,
-                            tools=selected_tools,
-                            system_prompt=self.system_prompt,
-                        )
-                        self._agent_cache[cache_key] = agent
-                        logger.info(f"💾 创建Agent [工具数: {len(selected_tools)}]")
-                    else:
-                        agent = self._agent_cache[cache_key]
-                        logger.info(f"♻️  复用Agent")
+                    model_with_tools = self._get_model_with_tools(tool_names)
                 except Exception as e:
-                    logger.error(f"❌ Agent创建失败: {e}")
+                    logger.error(f"❌ 模型绑定工具失败: {e}")
                     stats.error_occurred = True
-                    stats.error_message = f"Agent创建失败: {str(e)}"
+                    stats.error_message = f"模型绑定工具失败: {str(e)}"
                     yield "哎呀，我这边有点卡住了，稍等一下再试好吗？"
                     return
                 
-                # 第3步：构建消息列表
+                # ===== 第3步：构建初始消息列表 =====
                 try:
-                    history_messages = self.conversation_manager.get_history(session_id)
-                    stats.history_messages_count = len(history_messages)
-                    
                     current_message = HumanMessage(content=user_query)
-                    all_messages = history_messages + [current_message]
+                    
+                    # SystemMessage + 历史消息 + 当前消息
+                    messages = [
+                        SystemMessage(content=self.system_prompt),
+                        *history_messages,
+                        current_message
+                    ]
                     
                     logger.info(f"💬 使用历史消息: {len(history_messages)}条 ({len(history_messages)//2}轮)")
+                    logger.info(f"💬 总消息数: {len(messages)}条 (含SystemMessage)")
                 except Exception as e:
                     logger.error(f"❌ 构建消息列表失败: {e}")
-                    all_messages = [HumanMessage(content=user_query)]
+                    messages = [
+                        SystemMessage(content=self.system_prompt),
+                        HumanMessage(content=user_query)
+                    ]
                 
-                # 第4步：流式输出（直接迭代，不使用辅助方法）
+                # ===== 第4步：多轮工具调用循环（关键修改）=====
                 main_model_start = time.perf_counter()
-                first_token_received = False
-                current_tool_call = None
-                tool_call_start = None
-                full_response = []
-
-                try:
-                    async for stream_mode, data in agent.astream(
-                        {"messages": all_messages},
-                        stream_mode=["messages", "updates"]
-                    ):
-                        if stream_mode == "messages":
-                            token, metadata = data
-
-                            if isinstance(token, AIMessageChunk):
-                                if not first_token_received and token.content:
-                                    stats.main_model_ttft = time.perf_counter() - main_model_start
-                                    first_token_received = True
-                                    logger.info(f"⚡ 主模型TTFT: {stats.main_model_ttft:.3f}s")
-
-                                if token.content:
-                                    stats.total_tokens += len(token.content)
-                                    full_response.append(token.content)
-                                    yield token.content
-
-                                if token.tool_call_chunks:
-                                    for tc in token.tool_call_chunks:
-                                        if tc.get("name"):
-                                            tool_name = tc["name"]
-                                            yield f"\n[正在调用工具: {tool_name}]\n"
-                                            current_tool_call = tool_name
-                                            tool_call_start = time.perf_counter()
-
-                            elif isinstance(token, AIMessage):
-                                # 处理完整消息（当模型不流式返回时）
-                                if not first_token_received and token.content:
-                                    stats.main_model_ttft = time.perf_counter() - main_model_start
-                                    first_token_received = True
-                                    logger.info(f"⚡ 主模型TTFT: {stats.main_model_ttft:.3f}s")
-
-                                if token.content:
-                                    stats.total_tokens += len(token.content)
-                                    full_response.append(token.content)
-                                    yield token.content
-
-                        elif stream_mode == "updates":
-                            for node_name, update in data.items():
-                                if node_name == "tools":
-                                    messages = update.get("messages", [])
-                                    for msg in messages:
-                                        if isinstance(msg, ToolMessage):
-                                            tool_duration = time.perf_counter() - tool_call_start if tool_call_start else 0
-                                            stats.tool_calls.append({
-                                                "name": current_tool_call or "unknown",
-                                                "duration": tool_duration,
-                                                "result": msg.content[:50]
-                                            })
-                                            logger.info(f"🔧 工具完成: {current_tool_call} | 耗时: {tool_duration:.3f}s")
-
-                                            tool_result = msg.content[:100]
-                                            yield f"\n[工具结果: {tool_result}...]\n"
-                                            
-                except Exception as e:
-                    logger.error(f"❌ 流式输出异常: {e}")
-                    stats.error_occurred = True
-                    stats.error_message = str(e)
-                    if not full_response:
-                        yield "刚才好像走神了，能再说一遍吗？"
+                full_response_for_history = []
+                iteration = 0
                 
-                # 第5步：保存对话历史
-                if save_history and full_response and not stats.error_occurred:
+                while iteration < self.max_iterations:
+                    iteration += 1
+                    logger.info(f"🔄 第 {iteration} 轮对话...")
+                    
+                    first_token_received = False
+                    gathered_message = None
+                    tool_calls_detected = set()
+                    
+                    # 流式调用模型
+                    async for chunk in model_with_tools.astream(messages):
+                        # 记录首token时间
+                        if not first_token_received:
+                            stats.main_model_ttft = time.perf_counter() - main_model_start
+                            first_token_received = True
+                            logger.info(f"⚡ 主模型TTFT: {stats.main_model_ttft:.3f}s")
+                        
+                        # 关键：使用 + 操作符合并chunk
+                        if gathered_message is None:
+                            gathered_message = chunk
+                        else:
+                            gathered_message = gathered_message + chunk
+                        
+                        # 输出内容
+                        if chunk.content:
+                            content = chunk.content
+                            stats.total_tokens += len(content)
+                            full_response_for_history.append(content)
+                            yield content
+                        
+                        # 检测工具调用（去重）
+                        if gathered_message.tool_calls:
+                            for tc in gathered_message.tool_calls:
+                                tool_name = tc.get('name')
+                                if tool_name and tool_name not in tool_calls_detected:
+                                    tool_calls_detected.add(tool_name)
+                                    yield f"\n[正在调用工具: {tool_name}]\n"
+                                    logger.info(f"🔧 检测到工具调用: {tool_name}")
+                    
+                    # 检查是否有工具调用
+                    if not gathered_message or not gathered_message.tool_calls:
+                        logger.info("✅ 没有更多工具调用，结束循环")
+                        break
+                    
+                    # 执行工具
+                    tool_calls = gathered_message.tool_calls
+                    logger.info(f"🔧 执行 {len(tool_calls)} 个工具调用")
+                    
+                    tool_results = await self._execute_tools(tool_calls, user_query, stats)
+                    
+                    # 显示工具结果
+                    for tr in tool_results:
+                        if not tr.get('error'):
+                            result_display = f"\n[工具结果: {tr['content'][:100]}...]\n"
+                            full_response_for_display = result_display  # 用于显示
+                            yield result_display
+                    
+                    # 构建下一轮的消息列表（关键：将工具结果传回模型）
+                    tool_messages = [
+                        ToolMessage(
+                            content=tr["content"],
+                            tool_call_id=tr["tool_call_id"],
+                            name=tr["name"]
+                        )
+                        for tr in tool_results
+                    ]
+                    
+                    messages = messages + [gathered_message] + tool_messages
+                    
+                    # 显示继续处理（如果不是最后一轮）
+                    if iteration < self.max_iterations:
+                        yield "\n[继续处理...]\n"
+                
+                if iteration >= self.max_iterations:
+                    logger.warning(f"⚠️ 达到最大迭代次数 {self.max_iterations}，强制结束")
+                
+                # ===== 第5步：保存对话历史 =====
+                if save_history and full_response_for_history and not stats.error_occurred:
                     try:
-                        ai_message = AIMessage(content="".join(full_response))
-                        await self.conversation_manager.add_exchange(session_id, current_message, ai_message)
+                        ai_content = "".join(full_response_for_history)
+                        ai_message = AIMessage(content=ai_content)
+                        
+                        await self.conversation_manager.add_exchange(
+                            session_id, 
+                            current_message, 
+                            ai_message
+                        )
+                        
+                        logger.info(f"💾 保存历史: 用户[{user_query[:30]}...] -> AI[{ai_content[:30]}...]")
+                        
                     except Exception as e:
                         logger.error(f"❌ 保存历史记录失败: {e}")
                 
-                # 统计时间
+                # 统计
                 stats.main_model_total_time = time.perf_counter() - main_model_start
                 stats.total_time = time.perf_counter() - total_start
                 
@@ -936,10 +1110,11 @@ class StreamingAgent:
 # ==================== 8. 初始化（保持不变）====================
 async def create_streaming_agent(
     mode: str = "hybrid",
-    max_history_rounds: int = 10
+    max_history_rounds: int = 10,
+    parallel_tool_calls: bool = True
 ):
     """创建流式Agent"""
-    logger.info(f"📝 初始化 (工具选择模式: {mode}, 历史轮数: {max_history_rounds})...")
+    logger.info(f"📝 初始化 (工具选择模式: {mode}, 历史轮数: {max_history_rounds}, 并行工具: {parallel_tool_calls})...")
     
     try:
         # 验证环境变量
@@ -978,6 +1153,7 @@ async def create_streaming_agent(
             max_tools=5,
             mode=mode,
             max_history_rounds=max_history_rounds,
+            parallel_tool_calls=parallel_tool_calls,
         )
         
         logger.info("✅ 初始化完成（已加载小未系统提示词）")
@@ -989,87 +1165,66 @@ async def create_streaming_agent(
 
 # ==================== 9. 使用示例（保持不变）====================
 async def main():
-    # try:
-    #     # 创建Agent
-    #     agent = await create_streaming_agent(mode="model_only", max_history_rounds=10)
+    try:
+        # 创建Agent（启用并发工具执行）
+        agent = await create_streaming_agent(
+            mode="model_only", 
+            max_history_rounds=10,
+            parallel_tool_calls=True  # 并发执行工具
+        )
         
-    #     session_id = "user_001"
+        session_id = "user_005"
         
-    #     queries = [
-    #         "你好，我叫曦沐",
-    #         "我叫什么名字？",
-    #         "帮我计算 123 + 456",
-    #         "刚才计算的结果是多少？",
-    #         "北京天气怎么样？",
-    #         "最近AI圈有什么新闻吗，还有上海今天的天气怎么样",
-    #         "我刚才问了什么",
-    #         "你叫什么名字",
-    #     ]
-        
-    #     for i, query in enumerate(queries, 1):
-    #         try:
-    #             print(f"\n{'='*60}")
-    #             print(f"👤 用户 (第{i}轮): {query}")
-    #             print("🤖 AI: ", end="", flush=True)
-                
-    #             async for token in agent.astream(query, session_id=session_id):
-    #                 print(token, end="", flush=True)
-                
-    #             print()
-                
-    #             if hasattr(agent, 'last_stats'):
-    #                 stats = agent.last_stats
-    #                 print(f"\n[统计] 工具选择: {stats.tool_selection_time:.3f}s ({stats.tool_selection_method}) | "
-    #                       f"TTFT: {stats.main_model_ttft:.3f}s | "
-    #                       f"历史消息: {stats.history_messages_count}条 | "
-    #                       f"全流程: {stats.total_time:.3f}s")
-    #                 if stats.error_occurred:
-    #                     print(f"[错误] {stats.error_message}")
-                
-    #             await asyncio.sleep(0.5)
-                
-    #         except Exception as e:
-    #             logger.error(f"❌ 处理第{i}轮对话失败: {e}")
-    #             print(f"\n[错误] 这轮对话出错了: {e}")
-    #             continue
-        
-    #     # 动态修改历史轮数
-    #     try:
-    #         print(f"\n{'='*60}")
-    #         print("📝 动态修改历史轮数为5轮...")
-    #         agent.set_max_history_rounds(5)
-    #     except Exception as e:
-    #         logger.error(f"❌ 修改历史轮数失败: {e}")
-        
-    #     # 新会话
-    #     try:
-    #         print(f"\n{'='*60}")
-    #         print("📝 开启新会话（无历史）...")
-    #         async for token in agent.astream("我叫什么名字？", session_id="user_002"):
-    #             print(token, end="", flush=True)
-    #         print()
-    #     except Exception as e:
-    #         logger.error(f"❌ 新会话测试失败: {e}")
+        queries = [
+            "你好，我叫曦沐",
+            "我叫什么名字？",
+            "帮我计算 123 + 456",
+            "刚才计算的结果是多少？",
+            "北京天气怎么样？",
+            "今天北京和上海的天气怎么样，温差是多少",  # 测试并发工具
+            "我刚才问了什么",
+            "介绍一下你自己",
+            "先帮我查询一下成都未来三天的天气，看适不适合旅游，然后再帮我查询一下上海近一星期的天气，看适不适合出门"
+            # "帮我查看一下今天北京和上海的天气，然后保存到文件",
             
-    # except Exception as e:
-    #     logger.critical(f"💥 主程序异常: {e}")
-    #     print(f"程序启动失败: {e}")
+        ]
+        
+        for i, query in enumerate(queries, 1):
+            try:
+                print(f"\n{'='*60}")
+                print(f"👤 用户 (第{i}轮): {query}")
+                print("🤖 AI: ", end="", flush=True)
+                
+                async for token in agent.astream(query, session_id=session_id):
+                    print(token, end="", flush=True)
+                
+                print()
+                
+                if hasattr(agent, 'last_stats'):
+                    stats = agent.last_stats
+                    print(f"\n[统计] 工具选择: {stats.tool_selection_time:.3f}s ({stats.tool_selection_method}) | "
+                          f"TTFT: {stats.main_model_ttft:.3f}s | "
+                          f"历史消息: {stats.history_messages_count}条 | "
+                          f"全流程: {stats.total_time:.3f}s")
+                    if stats.error_occurred:
+                        print(f"[错误] {stats.error_message}")
+                
+                await asyncio.sleep(0.5)
+                
+            except Exception as e:
+                logger.error(f"❌ 处理第{i}轮对话失败: {e}")
+                print(f"\n[错误] 这轮对话出错了: {e}")
+                continue
+            
+    except Exception as e:
+        logger.critical(f"💥 主程序异常: {e}")
+        print(f"程序启动失败: {e}")
 
-
-    #创建Agent
-    agent = await create_streaming_agent(mode="model_only", max_history_rounds=10)
-
-    session_id = "user_001"
-    query = "介绍一下你自己"
-    
-    async for token in agent.astream(query, session_id=session_id):
-       print(token, end="", flush=True) 
-    
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-        #await main()
+        # await main()
     except KeyboardInterrupt:
         logger.info("👋 用户中断程序")
         print("\n再见！")
